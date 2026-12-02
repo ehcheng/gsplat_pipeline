@@ -27,13 +27,15 @@ const BACKGROUND = '0.025,0.025,0.03,1';
 
 // Renders <scene>/thumbnail.jpg from frame.chosen.camera and returns the record frame.mjs
 // stores as frame.thumbnail. `frame` is the parsed frame.json.
-export const renderThumbnail = (scene, frame) => {
+// `overrides` (underwater scenes, scripts/water.mjs): { source, background } replace the publish
+// PLY and the background colour; without them nothing changes.
+export const renderThumbnail = (scene, frame, overrides = {}) => {
   const camera = frame?.chosen?.camera;
   if (!camera) throw new Error(`${scene} has no chosen camera; run frame.mjs pass 2 (--azimuth) first`);
   // frame.json stores absolute paths, which go stale when scene folders move; the publish
   // PLY always sits next to it.
   const local = join(scene, 'frame', 'publish.ply');
-  const source = existsSync(local) ? local : frame.publishPly;
+  const source = overrides.source ?? (existsSync(local) ? local : frame.publishPly);
   if (!source || !existsSync(source)) throw new Error(`No publish PLY for ${scene}; run frame.mjs pass 2 first`);
 
   const { width, height, supersample } = THUMBNAIL;
@@ -41,7 +43,7 @@ export const renderThumbnail = (scene, frame) => {
   const out = join(scene, 'thumbnail.jpg');
   const render = spawnSync(process.execPath, [cli, '--no-tty', '-q', '-w', source,
     '--camera-pos', camera.position.join(','), '--camera-target', camera.target.join(','), '--camera-up', '0,1,0',
-    '--camera-fov', String(camera.fov), '--projection', 'pinhole', '--background', BACKGROUND,
+    '--camera-fov', String(camera.fov), '--projection', 'pinhole', '--background', overrides.background ?? BACKGROUND,
     '--resolution', `${width * supersample}x${height * supersample}`, raw], { stdio: ['ignore', 'inherit', 'inherit'] });
   if (render.status !== 0) throw new Error(`thumbnail render failed (exit ${render.status})`);
   const ff = spawnSync('ffmpeg', ['-hide_banner', '-loglevel', 'error', '-y', '-i', raw,

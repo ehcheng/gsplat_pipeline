@@ -48,6 +48,7 @@ import { fileURLToPath } from 'node:url';
 import { loadRegistry } from './site.mjs';
 import { writeSocial } from './social.mjs';
 import { patchViewerBundle, viewerPage, XR_DEFAULTS } from './viewer-patch.mjs';
+import { buildWaterJson } from './water.mjs';
 
 const here = dirname(fileURLToPath(import.meta.url));
 const project = resolve(here, '..');
@@ -154,6 +155,15 @@ const source = usePublishPly ? publishPly : input;
 const actions = !usePublishPly && frame?.rotate ? ['-r', frame.rotate.join(',')] : [];
 const sceneDir = frame ? dirname(dirname(frameCandidate)) : dirname(dirname(input));
 
+// Underwater scenes (scripts/water.mjs): "water": { "medium"?, "clarity"?, "exposure"?, ... } in
+// the registry, or --water <medium.json>. The PLY is uw_train.py's drained splat; water.json
+// carries the lake, which the patched viewer puts back around the visitor.
+const waterOptions = flags.water ? { medium: flags.water } : (registered?.water ?? null);
+const waterJson = waterOptions
+  ? buildWaterJson(resolve(project, waterOptions.medium ?? join(sceneDir, 'uw', 'medium.json')), frame ? frameCandidate : null, waterOptions)
+  : null;
+const writeWater = (dir) => { if (waterJson) writeFileSync(join(dir, 'water.json'), `${JSON.stringify(waterJson, null, 1)}\n`); };
+
 const viewerHtml = (baseHref, title, contentUrl = './scene.sog', xr = false) =>
   viewerPage({ baseHref, title, contentUrl, camera: frame?.chosen?.camera ?? null, xr });
 
@@ -223,7 +233,8 @@ if (!flags['vr-only']) {
   // Link-preview image from <scene>/thumbnail.jpg; see scripts/social.mjs.
   const social = writeSocial(sceneDir, output);
   // FPS-style gamepad look/move rates, no AR/VR; see scripts/viewer-patch.mjs.
-  writeFileSync(join(output, 'index.js'), patchViewerBundle(pristineBundle, { xr: false }));
+  writeFileSync(join(output, 'index.js'), patchViewerBundle(pristineBundle, { xr: false, water: Boolean(waterJson) }));
+  writeWater(output);
 
   const result = {
     source: basename(input),
@@ -282,7 +293,8 @@ if (!flags['no-vr']) {
 
   // The /vr page starts on WebGL (see viewerPage in scripts/viewer-patch.mjs).
   writeFileSync(join(vrOutput, 'index.html'), viewerHtml(`/3d/${slug}/vr/`, `${slug.replaceAll('-', ' ')} VR`, lod ? './lod/lod-meta.json' : './scene.sog', true));
-  writeFileSync(join(vrOutput, 'index.js'), patchViewerBundle(pristineBundle, { xr: true, xrFramebufferScale: vrOptions.xrFramebufferScale, xrFarClip: vrOptions.xrFarClip, xrFixedFoveation: vrOptions.xrFixedFoveation, xrFrameRate: vrOptions.xrFrameRate, xrSortEpsilon: vrOptions.xrSortEpsilon }));
+  writeFileSync(join(vrOutput, 'index.js'), patchViewerBundle(pristineBundle, { xr: true, xrFramebufferScale: vrOptions.xrFramebufferScale, xrFarClip: vrOptions.xrFarClip, xrFixedFoveation: vrOptions.xrFixedFoveation, xrFrameRate: vrOptions.xrFrameRate, xrSortEpsilon: vrOptions.xrSortEpsilon, water: Boolean(waterJson) }));
+  writeWater(vrOutput);
 
   const sogBytes = statSync(sog).size;
   const result = {

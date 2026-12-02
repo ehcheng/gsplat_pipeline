@@ -70,6 +70,7 @@ import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { renderViewerHtml } from '@playcanvas/supersplat-viewer';
 import { defaultSettings } from '@playcanvas/supersplat-viewer/settings';
+import { WATER_RUNTIME } from './water.mjs';
 
 const GAMEPAD_DEVICE = String.raw`// ---- user-facing "Invert Y-Axis" setting (see scripts/viewer-patch.mjs) ----
 const lookSettings = {
@@ -312,7 +313,7 @@ const replaceOnce = (source, needle, replacement) => {
 };
 
 export function patchViewerBundle(source, options = {}) {
-  const { xr, xrFramebufferScale, xrFarClip, xrFixedFoveation, xrFrameRate, xrSortEpsilon } = { ...XR_DEFAULTS, ...options };
+  const { xr, xrFramebufferScale, xrFarClip, xrFixedFoveation, xrFrameRate, xrSortEpsilon, water } = { ...XR_DEFAULTS, ...options };
   if (!(xrSortEpsilon >= 1e-3 && xrSortEpsilon <= 0.1)) throw new Error('viewer-patch: xrSortEpsilon must be in [0.001, 0.1]');
   if (!(xrFramebufferScale > 0 && xrFramebufferScale <= 1)) throw new Error('viewer-patch: xrFramebufferScale must be in (0, 1]');
   if (!(xrFarClip >= 1000)) throw new Error('viewer-patch: xrFarClip must be >= 1000');
@@ -339,7 +340,7 @@ export function patchViewerBundle(source, options = {}) {
     throw new Error('viewer-patch: KeyboardMouseDevice now precedes GamepadDevice; update scripts/viewer-patch.mjs.');
   }
   let patched = source
-    .replace(pattern, () => `\n${GAMEPAD_DEVICE}\n`)
+    .replace(pattern, () => `\n${water ? `${WATER_RUNTIME}\n` : ''}${GAMEPAD_DEVICE}\n`)
     .replace(mouseLook, () => '        mouseRotate.set(mouse[0], (isFirstPerson && lookSettings.invertY ? -1 : 1) * mouse[1], 0);\n');
 
   // Every device starts in Orbit around the opening camera's target (drag orbits, two fingers or
@@ -404,6 +405,13 @@ export function patchViewerBundle(source, options = {}) {
     '    const preferences = readPreferences(platform.mobile);\n',
     "    const preferences = readPreferences(/OculusBrowser|\\bQuest\\b/u.test(navigator.userAgent)); // Quest: Performance; phones: Default (scripts/viewer-patch.mjs)\n"
   );
+
+  // Underwater scenes (options.water, see scripts/water.mjs): once the splats and camera exist,
+  // load water.json and install the in-water shading and its settings switch.
+  if (water) {
+    const perfApplied = '                applyPerfSettings();\n            }\n            const eventHandler = app.systems.gsplat;\n';
+    patched = replaceOnce(patched, perfApplied, perfApplied + '            installWater(app, camera, gsplat); // (scripts/water.mjs)\n');
+  }
 
   const hasAR = '        state.hasAR = state.canStartAR || webglAR;\n';
   const hasVR = '        state.hasVR = state.canStartVR || webglVR;\n';
@@ -494,20 +502,23 @@ if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.ur
   const project = resolve(dirname(fileURLToPath(import.meta.url)), '..');
   const bundle = join(project, 'node_modules', '@playcanvas', 'supersplat-viewer', 'public', 'index.js');
   const pristine = readFileSync(bundle, 'utf8');
-  const main = patchViewerBundle(pristine, { xr: false });
+  const plain = patchViewerBundle(pristine, { xr: false });
   const root = join(project, 'dist', '3d');
   const scenes = existsSync(root) ? readdirSync(root).filter((name) => statSync(join(root, name)).isDirectory() && existsSync(join(root, name, 'index.html'))) : [];
   for (const scene of scenes) {
+    // Underwater scenes carry water.json next to the page (see scripts/water.mjs).
+    const water = existsSync(join(root, scene, 'water.json'));
+    const main = water ? patchViewerBundle(pristine, { xr: false, water: true }) : plain;
     writeFileSync(join(root, scene, 'index.html'), viewerPage(readPage(join(root, scene, 'index.html'))));
     writeFileSync(join(root, scene, 'index.js'), main);
-    console.log(`patched dist/3d/${scene}/index.{html,js} (${(main.length / 1048576).toFixed(2)} MiB, no AR/VR)`);
+    console.log(`patched dist/3d/${scene}/index.{html,js} (${(main.length / 1048576).toFixed(2)} MiB, no AR/VR${water ? ', water' : ''})`);
     const vrDir = join(root, scene, 'vr');
     if (existsSync(join(vrDir, 'index.html'))) {
       writeFileSync(join(vrDir, 'index.html'), viewerPage({ ...readPage(join(vrDir, 'index.html')), xr: true }));
       // The /vr build records its framebuffer scale in build.json so a re-patch keeps it.
       const buildJson = join(vrDir, 'build.json');
       const built = existsSync(buildJson) ? JSON.parse(readFileSync(buildJson, 'utf8')).vr ?? {} : {};
-      const opts = { xr: true };
+      const opts = { xr: true, water: existsSync(join(vrDir, 'water.json')) };
       for (const key of ['xrFramebufferScale', 'xrFarClip', 'xrFixedFoveation', 'xrFrameRate', 'xrSortEpsilon']) if (built[key] !== undefined) opts[key] = built[key];
       const effective = { ...XR_DEFAULTS, ...opts };
       writeFileSync(join(vrDir, 'index.js'), patchViewerBundle(pristine, opts));
