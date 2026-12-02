@@ -29,6 +29,7 @@
  *   --fov <deg>          vertical field of view (default 60)
  *   --azimuth <deg>      finalize: chosen azimuth (0 = the capture-prior direction, see below)
  *   --lift <fraction>    target height as a fraction of camera height above ground (default 0.45)
+ *   --center <x,y,z>     subject center in PLY space, replacing the automatic one (pass it to both passes)
  *   --far-radius <units> pass 2: pull splats beyond this radius onto a shell (default 300 x capture radius)
  *   --max-roll <deg>     frames rolled further than this from level are left out of the gravity estimate (default 20)
  *
@@ -236,7 +237,11 @@ const groundCenter = [median(pick.map((p) => p[0])), median(pick.map((p) => p[1]
 const subjectRadius = percentile(pick.map((p) => Math.hypot(...horizontal(p, groundCenter))), 0.9);
 const camHeight = median(cams.map((c) => dot(sub(c.center, groundCenter), meanUp)));
 const targetLift = Number(opts.lift ?? 0.45);
-const center = add(groundCenter, mul(meanUp, camHeight * targetLift));
+// --center overrides the automatic subject center (PLY space, the same frame as the COLMAP
+// model), for scenes where the splat median lands away from the subject.
+const centerOverride = opts.center === undefined ? null : String(opts.center).split(',').map(Number);
+if (centerOverride && (centerOverride.length !== 3 || !centerOverride.every(Number.isFinite))) throw new Error(`--center needs x,y,z in PLY space, got ${opts.center}`);
+const center = centerOverride ?? add(groundCenter, mul(meanUp, camHeight * targetLift));
 
 // Prior azimuth: direction from the subject toward the mean camera position.
 const priorDir2 = horizontal(camCentroid, center);
