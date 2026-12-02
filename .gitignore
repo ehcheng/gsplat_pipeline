@@ -39,3 +39,7 @@ pipeline/timings.json
 *.JPG
 *.zip
 *.exe
+
+# Python bytecode
+__pycache__/
+*.pyc

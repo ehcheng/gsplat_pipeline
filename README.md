@@ -79,6 +79,8 @@ With a rig of several GoPros, set every camera to the same exposure settings (sh
 
 Other cameras: stills from a mirrorless camera or a phone go in `cam1` like any other camera's; run with `-Lens pinhole` (or `fisheye` for a fisheye lens). A single handheld phone video also works well. Put it in `raw\cam1.mp4` and run with `-Lens pinhole -SharpestOf 5`, which keeps the sharpest frame of every five instead of sampling at a fixed rate. See [pipeline/docs/PHONE_VIDEO.md](./pipeline/docs/PHONE_VIDEO.md) for shooting tips and for masking people who walk through the shot.
 
+Underwater: dive sets go through `pipeline\underwater\underwater.ps1` instead: masks for divers and dive lights, SfM tuned for long dives, LichtFeld training, then a crop that removes the fog splats a trainer puts in open water. An experimental water-aware trainer and a viewer Water mode are there too. See [pipeline/docs/UNDERWATER.md](./pipeline/docs/UNDERWATER.md).
+
 ### 2. Know the lens mode
 
 GoPro files do not record the lens mode, so you tell the pipeline. `wide` is recommended and maps to the `OPENCV_FISHEYE` camera model with 3DGUT training. `linear`, `linear-hl` and `narrow` map to `OPENCV` with COLMAP undistortion and plain pinhole training. SuperView and HyperView are rejected outright; re-shoot. Other cameras: `pinhole` for ordinary lenses, `fisheye` for fisheyes. See `pipeline/docs/LENS_MODES.md`.
