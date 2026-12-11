@@ -143,6 +143,26 @@ class Frame:
     pass
 
 
+def camera_intrinsics(cam, width):
+    """COLMAP camera scaled so its long side is width -> (w, h, fx, fy, cx, cy, 'fisheye'|'pinhole', radial)."""
+    s = width / max(cam['w'], cam['h'])
+    w, h = int(round(cam['w'] * s)), int(round(cam['h'] * s))
+    p = cam['params']
+    if cam['model'] == 'OPENCV_FISHEYE':
+        return w, h, p[0] * s, p[1] * s, p[2] * s, p[3] * s, 'fisheye', list(p[4:8])
+    if cam['model'] not in ('PINHOLE', 'OPENCV', 'SIMPLE_PINHOLE'):
+        raise SystemExit(f'Unsupported camera model {cam["model"]}')
+    if cam['model'] == 'OPENCV' and any(abs(v) > 1e-9 for v in p[4:8]):
+        raise SystemExit('OPENCV with distortion: undistort first (colmap image_undistorter) or use a fisheye model.')
+    fx, fy, cx, cy = (p[0], p[0], p[1], p[2]) if cam['model'] == 'SIMPLE_PINHOLE' else p[:4]
+    return w, h, fx * s, fy * s, cx * s, cy * s, 'pinhole', None
+
+
+def camera_rays(fx, fy, cx, cy, w, h, model, radial):
+    """Unit camera-space ray per pixel, (h, w, 3), for camera_intrinsics() output."""
+    return fisheye_rays(fx, fy, cx, cy, radial, w, h) if model == 'fisheye' else pinhole_rays(fx, fy, cx, cy, w, h)
+
+
 def fisheye_rays(fx, fy, cx, cy, k, w, h):
     """Unit camera-space rays for every pixel of an OPENCV_FISHEYE camera, by Newton inversion
     of theta_d = theta (1 + k1 theta^2 + k2 theta^4 + k3 theta^6 + k4 theta^8)."""
@@ -205,26 +225,10 @@ def load_frames(scene, width, masks_dir, cache_root, subset=0, sparse=None):
         imgs = imgs[:subset]
     frames, rays = [], {}
     for r in imgs:
-        cam = cams[r['cam']]
-        s = width / cam['w'] if cam['w'] >= cam['h'] else width / cam['h']
-        w, h = int(round(cam['w'] * s)), int(round(cam['h'] * s))
-        p = cam['params']
         fr = Frame()
-        fr.name, fr.cam, fr.w, fr.h = r['name'], r['cam'], w, h
+        fr.name, fr.cam = r['name'], r['cam']
         fr.folder = r['name'].split('/')[0]
-        if cam['model'] == 'OPENCV_FISHEYE':
-            fx, fy, cx, cy = p[0] * s, p[1] * s, p[2] * s, p[3] * s
-            fr.model, fr.radial = 'fisheye', list(p[4:8])
-        elif cam['model'] in ('PINHOLE', 'OPENCV', 'SIMPLE_PINHOLE'):
-            if cam['model'] == 'SIMPLE_PINHOLE':
-                fx = fy = p[0] * s; cx, cy = p[1] * s, p[2] * s
-            else:
-                fx, fy, cx, cy = p[0] * s, p[1] * s, p[2] * s, p[3] * s
-            if cam['model'] == 'OPENCV' and any(abs(v) > 1e-9 for v in p[4:8]):
-                raise SystemExit('OPENCV with distortion: undistort first (colmap image_undistorter) or use a fisheye model.')
-            fr.model, fr.radial = 'pinhole', None
-        else:
-            raise SystemExit(f'Unsupported camera model {cam["model"]}')
+        fr.w, fr.h, fx, fy, cx, cy, fr.model, fr.radial = camera_intrinsics(cams[r['cam']], width)
         fr.K = torch.tensor([[fx, 0, cx], [0, fy, cy], [0, 0, 1]], dtype=torch.float32)
         R = qvec_to_R(r['q'])
         vm = np.eye(4)
@@ -234,9 +238,9 @@ def load_frames(scene, width, masks_dir, cache_root, subset=0, sparse=None):
         fr.center = torch.tensor(-R.T @ np.asarray(r['t']), dtype=torch.float32)
         e = exif.get(r['name'], {})
         fr.fnumber, fr.exposure, fr.iso = float(e.get('fnumber') or 0), float(e.get('exposure') or 0), float(e.get('iso') or 0)
-        key = (r['cam'], w, h)
+        key = (r['cam'], fr.w, fr.h)
         if key not in rays:
-            rays[key] = fisheye_rays(fx, fy, cx, cy, fr.radial, w, h) if fr.model == 'fisheye' else pinhole_rays(fx, fy, cx, cy, w, h)
+            rays[key] = camera_rays(fx, fy, cx, cy, fr.w, fr.h, fr.model, fr.radial)
         fr.rays_key = key
         frames.append(fr)
     build_cache(scene, frames, width, masks_dir, cache_root)
@@ -257,7 +261,7 @@ def scaled_frame(fr, f, rays):
     sf.rays_key = (fr.cam, sf.w, sf.h)
     if sf.rays_key not in rays:
         fx, fy, cx, cy = float(K[0, 0]), float(K[1, 1]), float(K[0, 2]), float(K[1, 2])
-        rays[sf.rays_key] = fisheye_rays(fx, fy, cx, cy, fr.radial, sf.w, sf.h) if fr.model == 'fisheye' else pinhole_rays(fx, fy, cx, cy, sf.w, sf.h)
+        rays[sf.rays_key] = camera_rays(fx, fy, cx, cy, sf.w, sf.h, fr.model, fr.radial)
     return sf, rays[sf.rays_key]
 
 

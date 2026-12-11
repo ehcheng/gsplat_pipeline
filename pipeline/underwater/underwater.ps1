@@ -13,13 +13,15 @@ Stages (each skips when its output exists, unless -Force):
   baseline  LichtFeld on the photos as shot (lfs\splat_<iter>.ply); PPISP and exposure
             correction on, masks ignored                            run.ps1 -Stage train
   crop      drop the open-water fog splats: keep splats near SfM structure (and any
-            -Structure mesh) -> lfs\splat_<iter>_crop.ply            crop_to_structure.py
+            -Structure mesh, mapped by the to_colmap.json beside it from
+            align_metashape.py, or by -StructureTransform)
+            -> lfs\splat_<iter>_crop.ply                              crop_to_structure.py
   train     experimental, not in the defaults: water-aware training -> uw\splat_<iter>.ply,
             uw\medium.json (soft on large sets; see the doc)        uw_train.py
 
 Example:
   pwsh -File pipeline\underwater\underwater.ps1 -Scene <scene> -Lens fisheye
-  pwsh -File pipeline\underwater\underwater.ps1 -Scene <scene> -Stages crop -Structure D:\mesh_in_colmap_frame.ply -Force
+  pwsh -File pipeline\underwater\underwater.ps1 -Scene <scene> -Stages crop -Force -Structure <scene>\metashape\mesh.ply -MaxDist 0.06
 #>
 [CmdletBinding()]
 param(
@@ -28,6 +30,8 @@ param(
     [ValidateSet('fisheye', 'pinhole')] [string] $Lens = 'fisheye',
     [string[]] $Stages = @('stage', 'extract', 'masks', 'sfm', 'baseline', 'crop'),
     [string[]] $Structure = @(),
+    [string] $StructureTransform,
+    [double] $MaxDist = 0,
     [string[]] $CropArgs = @(),
     [ValidateRange(1000, 8192)] [int] $Width = 3840,
     [ValidateRange(1000, 200000)] [int] $Iterations = 30000,
@@ -98,6 +102,8 @@ foreach ($stage in $Stages) {
             if ((Test-Path $cropOut) -and -not $Force) { Write-Log "SKIP crop: $cropOut exists."; break }
             $cropCmd = @((Join-Path $PSScriptRoot 'crop_to_structure.py'), $scenePath, '--ply', $splat.FullName, '--preview')
             if ($Structure.Count) { $cropCmd += @('--structure') + $Structure }
+            if ($StructureTransform) { $cropCmd += @('--structure-transform', $StructureTransform) }
+            if ($MaxDist -gt 0) { $cropCmd += @('--max-dist', $MaxDist.ToString([cultureinfo]::InvariantCulture)) }
             $cropCmd += $CropArgs
             Invoke-Step 'crop to structure' { & cmd /c (Join-Path $PSScriptRoot 'uw-env.cmd') @cropCmd }
         }

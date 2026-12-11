@@ -49,7 +49,7 @@ The default stages are `stage, extract, masks, sfm, baseline, crop`:
 0.1 × d_med (isolated points from marine snow do not count), where d_med is the median distance
 from an SfM point to its nearest camera. It keeps a splat when its centre is within 0.2 × d_med
 of structure and its largest axis is under 0.2 × d_med. Tune with
-`-CropArgs '--max-dist','0.3'` and so on, and judge from the preview. Add a mesh with
+`-MaxDist 0.3` (other flags through `-CropArgs`), and judge from the preview. Add a mesh with
 `-Structure <mesh.ply>` (in the COLMAP frame; see below).
 
 Then frame and publish the cropped PLY like any other scene. Frame from outside: the default
@@ -117,25 +117,72 @@ When the photographer has a mesh of the same photos (Metashape, RealityCapture),
    coordinate system as the mesh, with no shift or reprojection.
 3. Optionally the dense point cloud as PLY.
 
-Aligning it (not yet scripted): match the photos by name between their camera export and
-`colmap\sparse\0\images.bin`, fit a similarity transform (Umeyama: scale, rotation,
-translation) from their camera centres to ours, check the residuals (a few mm on a good pair;
-drop outliers and refit), and write it as `{"matrix": 4x4}` for
-`crop_to_structure.py --structure-transform`. Without a camera export, ICP of the mesh against
-the SfM points also works, less precisely.
+Put the exports in `<scene>\metashape\` (`cameras.xml`, `mesh.ply`) and align them:
+
+```
+pipeline\underwater\uw-env.cmd pipeline\underwater\align_metashape.py <scene>
+```
+
+It matches the photos by name (Metashape label = COLMAP image name without folder and
+extension), fits a similarity transform (Umeyama) from their camera centres to ours, drops
+outliers and refits, and writes `metashape\to_colmap.json` (`{"matrix": 4x4}` plus residuals)
+for `crop_to_structure.py`, which uses it for any structure file in the same folder (or pass
+`--structure-transform`). The camera rotations are a check the fit never
+used. On the reference set all 2,285 photos matched; the centre residual was a median 2.6 % of
+d_med, smooth along the capture (the two solves bend slightly against each other, not noise),
+and rotations agreed to a median 0.6°, mostly a constant 0.33° camera-frame offset from the
+different fisheye models. Dense SfM points then sat a median 0.013 d_med from the mesh, none
+beyond 0.1 d_med. Without a camera export, ICP of the mesh against the SfM points also works,
+less precisely.
+
+Then crop against it (mesh faces are sampled every 0.02 d_med; a 28 M-face mesh loads in
+about 20 s):
+
+```
+pwsh -File pipeline\underwater\underwater.ps1 -Scene <scene> -Stages crop -Force `
+  -Structure <scene>\metashape\mesh.ply -MaxDist <x d_med>
+```
+
+The dense cloud is not needed for the crop: the mesh covers every SfM surface, and a 400 M-point
+cloud (12 GB) is too big to load whole.
 
 What it buys, in order of certainty:
 
-1. **A better crop** (near-certain). The mesh covers the surfaces SfM misses, so the crop can be
-   tighter (a few cm) without cutting real structure. That fixes the ragged edge and the streaks
-   over the far seabed. Use the mesh together with SfM points (the default union), because thin
-   things (rope, rods) are often missing or smoothed in a mesh.
-2. **Geometry-guided retraining** (largest potential gain, experimental). Fog exists because
-   nothing tells the trainer that the space between camera and wreck is empty. With the mesh,
-   start the splats on its surface and add a depth loss from the mesh rendered into every photo,
-   so splats that drift off the surface pay for it, and a background model takes the water
-   colour. Expect much cleaner novel views and fewer streaks; close-ups, already sharp, change
-   little. This needs a trainer that takes a custom loss (gsplat's, not LichtFeld).
+1. **A better crop** (measured). The mesh covers the surfaces SfM misses, so the crop can be
+   tighter without cutting real structure. On the reference set, 0.03 units (0.06 d_med) from
+   mesh + SfM kept 2.26 M of 5 M splats against 2.57 M for the SfM crop, with a cleaner outer
+   edge and fewer stray specks. It does not remove the large blurry splats lying on real
+   surfaces; capping splat size does, but leaves the surfaces see-through (a 0.05-unit cap
+   already drops half the opacity x area), so that needs retraining.
+2. **Depth-supervised retraining** (measured on pilots). `mesh_depth.py` casts every training
+   pixel's ray against the aligned mesh (NVIDIA Warp, about 100 s for 2,285 photos at 3840 px)
+   and writes `<scene>\colmap_mesh\`: a LichtFeld dataset (junctions to images, masks and the
+   sparse model) plus `depths\` (16-bit PNG, distance along the ray for fisheye cameras, 0 for
+   rays into open water). LichtFeld's own depth loss then uses it:
+
+   ```
+   LichtFeld-Studio --headless --train -d <scene>\colmap_mesh ... --use-depth-loss
+     --depth-loss-mode ssi-depth --depth-loss-weight 8 --no-depth-auto-generate
+   ```
+
+   `--no-depth-auto-generate` matters: without it LichtFeld generates MoGe-2 depth for any photo
+   whose map is missing. The loss is scale-and-shift invariant, anchored on SfM points (the mesh
+   depth and SfM agreed at a mean correlation of 0.99), and decays to 2 % of its weight by the
+   last step. Pilots on the full reference set (7k steps, 1536 px, 2 M cap, every 8th photo held
+   out, compared after the same mesh crop):
+
+   | Run | Held-out PSNR | depth AbsRel vs SfM |
+   | --- | --- | --- |
+   | baseline | 21.70 dB | 0.248 |
+   | depth loss, weight 2 (default) | 21.82 dB | 0.043 |
+   | depth loss, weight 8 | 21.92 dB | 0.032 |
+   | weight 2 + init from 1 M mesh samples | 21.30 dB | 0.061 |
+
+   Depth supervision costs nothing in held-out quality and puts the geometry on the surfaces.
+   Starting from mesh samples was worse: the mesh extends over seabed the photos barely cover,
+   and splats started there stay as a soft blue carpet. Keep the SfM init. (A pilot on a
+   400-photo subset with its own COLMAP solve is useless for the crop and init comparisons:
+   the mesh transform belongs to the full solve's frame.)
 3. **A proper Water mode** (later). The water model below failed partly because it had to infer
    distances from a foggy model while solving for the water. Mesh depth gives the true distance
    for every pixel, which makes separating surface colour from water and strobe well-posed. Fit

@@ -11,8 +11,8 @@ This keeps only the splats that sit on something:
 
   1. Structure = SfM points with at least --min-neighbors others within --density-radius
      (isolated points from marine snow or bad matches do not count), plus the points of any
-     --structure PLY (a surveyor's mesh or dense cloud, already in the COLMAP frame; mesh
-     faces are sampled by area).
+     --structure PLY (a surveyor's mesh or dense cloud, mapped into the COLMAP frame by the
+     to_colmap.json beside it or --structure-transform; mesh faces are sampled by area).
   2. Keep a splat if its centre is within --max-dist of the structure and its largest axis is
      below --max-size.
 
@@ -44,6 +44,8 @@ import numpy as np
 from plyfile import PlyData, PlyElement
 from scipy.spatial import cKDTree
 
+FAR_SHARE = (0.2, 0.4, 0.8)  # x d_med: the report gives the share of splats beyond each
+
 
 def qvec_to_R(q):
     w, x, y, z = q
@@ -52,8 +54,9 @@ def qvec_to_R(q):
                      [2 * x * z - 2 * w * y, 2 * y * z + 2 * w * x, 1 - 2 * x * x - 2 * y * y]], np.float64)
 
 
-def read_camera_centers(path):
-    centers, ups = [], []
+def read_image_poses(path):
+    """images.bin -> [(name, world-to-camera R, camera centre)]."""
+    out = []
     with open(path, 'rb') as f:
         n = struct.unpack('<Q', f.read(8))[0]
         for _ in range(n):
@@ -61,14 +64,21 @@ def read_camera_centers(path):
             q = struct.unpack('<dddd', f.read(32))
             t = np.array(struct.unpack('<ddd', f.read(24)))
             f.read(4)
-            while f.read(1) != b'\x00':
-                pass
+            name = bytearray()
+            while (c := f.read(1)) != b'\x00':
+                name += c
             npts = struct.unpack('<Q', f.read(8))[0]
             f.seek(24 * npts, 1)
             R = qvec_to_R(q)
-            centers.append(-R.T @ t)
-            ups.append(-R[1])  # camera -y in world: "up" in the photo
-    return np.asarray(centers), np.asarray(ups)
+            out.append((name.decode(), R, -R.T @ t))
+    return out
+
+
+def read_camera_centers(path):
+    poses = read_image_poses(path)
+    centers = np.asarray([c for _, _, c in poses])
+    ups = np.asarray([-R[1] for _, R, _ in poses])  # camera -y in world: "up" in the photo
+    return centers, ups
 
 
 def read_points(path):
@@ -83,26 +93,66 @@ def read_points(path):
     return np.asarray(xyz, np.float64)
 
 
-def structure_points(path, spacing):
-    """Vertices of a point cloud, or area-weighted samples of a mesh's faces (one per spacing^2)."""
-    ply = PlyData.read(path)
+def read_ply_lists(path):
+    """PlyData, reading triangle faces with a fixed list length when the file allows it.
+
+    A 28 M-face mesh takes minutes through plyfile's per-face list path and seconds with
+    known_list_len; a mesh with any non-triangle face falls back to the slow path.
+    """
+    try:
+        return PlyData.read(path, known_list_len={'face': {'vertex_indices': 3}})
+    except Exception:
+        return PlyData.read(path)
+
+
+def read_mesh(path, M=np.eye(4)):
+    """PLY -> (vertices mapped by M, triangles or None, vertex record array)."""
+    ply = read_ply_lists(path)
     v = ply['vertex'].data
-    xyz = np.stack([v['x'], v['y'], v['z']], 1).astype(np.float64)
-    names = [e.name for e in ply.elements]
-    if 'face' not in names:
-        return xyz
+    xyz = np.stack([v['x'], v['y'], v['z']], 1).astype(np.float64) @ M[:3, :3].T + M[:3, 3]
+    if 'face' not in [e.name for e in ply.elements]:
+        return xyz, None, v
     faces = ply['face'].data
-    key = 'vertex_indices' if 'vertex_indices' in faces.dtype.names else faces.dtype.names[0]
-    tri = np.array([f for f in faces[key] if len(f) == 3], np.int64)
-    a, b, c = xyz[tri[:, 0]], xyz[tri[:, 1]], xyz[tri[:, 2]]
-    area = 0.5 * np.linalg.norm(np.cross(b - a, c - a), axis=1)
-    n = int(min(max(area.sum() / spacing ** 2, len(xyz)), 40e6))
-    rng = np.random.default_rng(0)
+    col = faces['vertex_indices' if 'vertex_indices' in faces.dtype.names else faces.dtype.names[0]]
+    if col.dtype != object:
+        tri = np.asarray(col).reshape(-1, 3)
+    else:
+        tri = np.array([f for f in col if len(f) == 3], np.int64)
+    return xyz, tri, v
+
+
+def face_areas(xyz, tri):
+    """Triangle areas (float32 corners: ~4 GB less peak memory than float64 on a 28 M-face mesh)."""
+    p = xyz.astype(np.float32)
+    a = p[tri[:, 0]]
+    return 0.5 * np.linalg.norm(np.cross(p[tri[:, 1]] - a, p[tri[:, 2]] - a), axis=1)
+
+
+def sample_faces(xyz, tri, n, seed=0):
+    """n area-weighted uniform samples on the triangles -> (points, face index, barycentric weights)."""
+    area = face_areas(xyz, tri)
+    rng = np.random.default_rng(seed)
     pick = rng.choice(len(tri), n, p=area / area.sum())
-    r1, r2 = rng.random(n), rng.random(n)
-    s = np.sqrt(r1)
-    pts = (1 - s)[:, None] * a[pick] + (s * (1 - r2))[:, None] * b[pick] + (s * r2)[:, None] * c[pick]
-    return np.concatenate([xyz, pts])
+    s, r2 = np.sqrt(rng.random(n)), rng.random(n)
+    w = np.stack([1 - s, s * (1 - r2), s * r2], 1)
+    t = tri[pick]
+    pts = w[:, :1] * xyz[t[:, 0]] + w[:, 1:2] * xyz[t[:, 1]] + w[:, 2:] * xyz[t[:, 2]]
+    return pts, pick, w
+
+
+def structure_points(path, spacing, M=np.eye(4)):
+    """Vertices of a point cloud, or area-weighted samples of a mesh's faces (one per spacing^2),
+    mapped by M into the COLMAP frame. spacing is in COLMAP units."""
+    xyz, tri, _ = read_mesh(path, M)
+    if tri is None:
+        return xyz
+    n = int(min(max(face_areas(xyz, tri).sum() / spacing ** 2, len(xyz)), 40e6))
+    return np.concatenate([xyz, sample_faces(xyz, tri, n)[0]])
+
+
+def structure_transform(path):
+    """4x4 from a to_colmap.json (align_metashape.py)."""
+    return np.asarray(json.load(open(path))['matrix'], np.float64)
 
 
 def newest_splat(scene):
@@ -174,7 +224,8 @@ def main():
     ap.add_argument('--density-radius', type=float, default=0.1, help='x d_med: neighbourhood for the SfM density test')
     ap.add_argument('--min-neighbors', type=int, default=8, help='SfM points with fewer neighbours are not structure')
     ap.add_argument('--structure', nargs='*', default=[], help='extra structure PLYs in the COLMAP frame (mesh or points)')
-    ap.add_argument('--structure-transform', help='JSON {"matrix": 4x4} mapping --structure files into the COLMAP frame')
+    ap.add_argument('--structure-transform', help='JSON {"matrix": 4x4} mapping --structure files into the COLMAP frame '
+                    '(default: to_colmap.json beside the first --structure file, if any)')
     ap.add_argument('--structure-only', action='store_true', help='ignore SfM points; crop to --structure alone')
     ap.add_argument('--preview', action='store_true', help='render before/after outside views (needs torch + gsplat)')
     args = ap.parse_args()
@@ -199,12 +250,13 @@ def main():
         print(f'SfM structure: {len(dense)} of {len(sfm)} points pass the density test', flush=True)
         parts.append(dense)
     if args.structure:
-        M = np.eye(4)
-        if args.structure_transform:
-            M = np.asarray(json.load(open(args.structure_transform))['matrix'], np.float64)
+        tf = args.structure_transform
+        if not tf and os.path.exists(beside := os.path.join(os.path.dirname(os.path.abspath(args.structure[0])), 'to_colmap.json')):
+            tf = beside
+            print(f'structure transform: {tf} (found beside the structure file)', flush=True)
+        M = structure_transform(tf) if tf else np.eye(4)
         for p in args.structure:
-            pts = structure_points(p, 0.02 * d_med)
-            pts = pts @ M[:3, :3].T + M[:3, 3]
+            pts = structure_points(p, 0.02 * d_med, M)
             print(f'structure {os.path.basename(p)}: {len(pts)} points', flush=True)
             parts.append(pts)
     if not parts:
@@ -214,12 +266,15 @@ def main():
     ply = PlyData.read(ply_path)
     v = ply['vertex'].data
     xyz = np.stack([v['x'], v['y'], v['z']], 1).astype(np.float64)
-    smax = np.exp(np.stack([v['scale_0'], v['scale_1'], v['scale_2']], 1)).max(1)
+    sc = np.exp(np.stack([v['scale_0'], v['scale_1'], v['scale_2']], 1))
+    smax = sc.max(1)
     opac = 1 / (1 + np.exp(-v['opacity'].astype(np.float64)))
-    dist, _ = cKDTree(structure).query(xyz, workers=-1)
+    # Exact distances are only needed up to the largest threshold used; beyond it the query
+    # returns inf. Far open-water splats are the slow queries (13 min uncapped on 29 M points).
+    bound = max(args.max_dist, *FAR_SHARE) * d_med
+    dist, _ = cKDTree(structure).query(xyz, workers=-1, distance_upper_bound=bound)
     keep = (dist < args.max_dist * d_med) & (smax < args.max_size * d_med)
 
-    sc = np.exp(np.stack([v['scale_0'], v['scale_1'], v['scale_2']], 1))
     weight = opac * np.sort(sc, 1)[:, 1:].prod(1)  # opacity x area of the two largest axes
     report = dict(
         input=ply_path, output=out, d_med=d_med,
@@ -228,7 +283,7 @@ def main():
         structure_files=args.structure, structure_only=args.structure_only, structure_points=int(len(structure)),
         splats_in=int(len(v)), splats_kept=int(keep.sum()),
         removed_share_of_opacity_area=float(weight[~keep].sum() / weight.sum()),
-        far_share={f'>{k}x d_med': float((dist > k * d_med).mean()) for k in (0.2, 0.4, 0.8)},
+        far_share={f'>{k}x d_med': float((dist > k * d_med).mean()) for k in FAR_SHARE},
     )
     PlyData([PlyElement.describe(v[keep], 'vertex')], comments=ply.comments).write(out)
     with open(os.path.splitext(out)[0] + '.crop.json', 'w') as f:
