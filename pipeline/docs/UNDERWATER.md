@@ -19,12 +19,13 @@ to a scene whose registry entry has a `water` key.
 | --- | --- | --- |
 | LichtFeld (MCMC, 3DGUT, PPISP) + `crop_to_structure.py` | **default** | sharp; close to a Metashape mesh of the same photos from outside views |
 | LichtFeld alone | fallback | sharp training views, fog from every outside view |
-| `uw_train.py` water-aware trainer + viewer Water mode | experimental | won on a 400-photo pilot, soft and streaky on the full 2,285-photo set |
+| `uw_train.py --init-ply --freeze-geometry` colour pass on the cropped LichtFeld model + viewer Water mode | optional, after the default | drained colours plus a Water switch; 1.3 dB below LichtFeld held out (no PPISP, no view-dependent colour) |
+| `uw_train.py` water-aware trainer from SfM points | experimental | won on a 400-photo pilot, soft and streaky on the full 2,285-photo set |
 
 The default path keeps what LichtFeld does well (sharp geometry and colour) and deletes the fog
-it builds to explain the water. The water model is kept: on fixed geometry, with distances
-taken from a surveyor's mesh, it is the planned route to a drained-colour or swim-in view (see
-"With a surveyor's mesh").
+it builds to explain the water. The water model is kept as a colour-only pass on that fixed
+geometry, which gives the drained view and the viewer's Water mode (see "With a surveyor's
+mesh", item 3).
 
 ## Running it
 
@@ -43,7 +44,7 @@ The default stages are `stage, extract, masks, sfm, baseline, crop`:
 | `sfm` | SIFT on the GPU at 3200 px; temporal pairs (window 20) plus a vocabulary tree for loop closure; `global_mapper`; then a trajectory check for teleported segments | `sfm.ps1`, `check_trajectory.py` |
 | `baseline` | LichtFeld, MCMC, 3DGUT, PPISP, 5 M splats, 30,000 steps, masks ignored | `run.ps1 -Stage train` |
 | `crop` | keeps splats near the photographed surfaces, writes `lfs\splat_<iter>_crop.ply`, `.crop.json` and a before/after `.preview.jpg` | `crop_to_structure.py` |
-| `train` | not a default; the experimental water-aware trainer, `uw\` | `uw_train.py` |
+| `train` | not a default; the water-aware trainer from SfM points, `uw\` (for the colour pass on frozen geometry, run `uw_train.py` directly; see "With a surveyor's mesh") | `uw_train.py` |
 
 `crop_to_structure.py` builds "structure" from SfM points that have at least 8 neighbours within
 0.1 × d_med (isolated points from marine snow do not count), where d_med is the median distance
@@ -183,10 +184,37 @@ What it buys, in order of certainty:
    and splats started there stay as a soft blue carpet. Keep the SfM init. (A pilot on a
    400-photo subset with its own COLMAP solve is useless for the crop and init comparisons:
    the mesh transform belongs to the full solve's frame.)
-3. **A proper Water mode** (later). The water model below failed partly because it had to infer
-   distances from a foggy model while solving for the water. Mesh depth gives the true distance
-   for every pixel, which makes separating surface colour from water and strobe well-posed. Fit
-   it as a colour-only pass on fixed geometry.
+3. **Water mode on the depth-supervised geometry** (measured). The water model below failed on
+   the full set because it had to infer distances from a foggy model while solving for the
+   water. Run it instead as a colour-only pass on the cropped, depth-supervised LichtFeld model:
+
+   ```
+   pipeline\underwater\uw-env.cmd pipeline\underwater\uw_train.py <scene> --init-ply <cropped LichtFeld PLY>
+     --freeze-geometry --surface-mask --width 3840 --iters 15000 --res-schedule 0:4,3000:2,8000:1
+   ```
+
+   `--init-ply` takes positions, shapes, opacities and the base colour from the PLY;
+   `--freeze-geometry` then trains only each splat's albedo and ambient fraction plus the medium
+   (no MCMC, about 30 steps a second at 1536 px). `--surface-mask` drops pixels where the mesh
+   depth maps (`<scene>\colmap\depths`, so point `<scene>\colmap` at `colmap_mesh`) see a
+   surface the cropped splats do not cover; otherwise the medium learns to paint that seabed as
+   water. Open water (depth 0) stays in the loss, and is what fits the water colour. The masks are
+   cached at 1/8 of the training size in `<out>\cache_<width>\surface\`; delete that folder after
+   rewriting the depth maps.
+
+   Before training, check that the photos see each surface from a range of distances, or the
+   medium cannot be told from the albedo: on the reference set the median mesh point is seen in
+   157 photos with a farthest/nearest distance ratio of 7.8 (90 % of points above 3). Also
+   render the LichtFeld PLY through gsplat (3DGUT fisheye) and compare with the photos after a
+   per-photo colour fit, since PPISP's corrections are not in the PLY: 23.4 dB uncropped there.
+
+   Results on the reference set: pilot (1536 px, 4k steps, every 8th photo held out) 20.6 dB
+   held out, 21.4 dB on pixels the splats cover, against 21.9 dB for LichtFeld with PPISP and
+   view-dependent colour. The full run (3840 px, 15k steps, all photos) took 41 min. The fitted
+   ambient light at depth is strongly blue-green (linear RGB 0.11, 1.19, 1.48) while attenuation
+   along the camera ray came out nearly grey (0.44 to 0.45 per unit): the photos were white-
+   balanced in Camera Raw, which removes most of the path's red loss before the trainer sees it.
+   The drained splats show rust and wood colours; the viewer's Water mode puts the lake back.
 4. Smaller: a check of our camera solve against theirs, and a pose for any photo we failed to
    register.
 

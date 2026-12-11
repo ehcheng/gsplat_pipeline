@@ -39,6 +39,10 @@ Outputs in <scene>/uw/:
 Regularisers: an albedo prior toward grey on visible splats (--albedo-prior), and an opacity
 cost for splats far from the SfM structure (--floater-penalty), which keeps open water in the
 medium model instead of in floaters. See pipeline/docs/UNDERWATER.md for the pilot numbers.
+
+Colour-only pass (--init-ply <splat.ply> --freeze-geometry [--surface-mask]): start from a
+trained splat (e.g. LichtFeld with mesh depth supervision, cropped), keep its geometry fixed and
+learn only albedo, ambient fraction and the medium. This is the recommended use on large sets.
 """
 import argparse
 import json
@@ -451,22 +455,67 @@ def knn_scale(xyz, k=4):
     return np.sqrt((d[:, 1:] ** 2).mean(1)).clip(1e-7, None)
 
 
+def make_params(means, log_scales, quats, opacity_logits, srgb):
+    """Trainable Gaussians; the starting albedo is the linearised colour x1.5 (the water dims
+    every photo), so the drained surface starts brighter than it looks underwater."""
+    rho = (srgb_to_linear(srgb) * 1.5).clamp(0.02, 0.98)
+    return torch.nn.ParameterDict({
+        'means': torch.nn.Parameter(means),
+        'scales': torch.nn.Parameter(log_scales),
+        'quats': torch.nn.Parameter(quats),
+        'opacities': torch.nn.Parameter(opacity_logits),
+        'albedo': torch.nn.Parameter(torch.logit(rho)),
+        'amb': torch.nn.Parameter(torch.zeros(means.shape[0], 1)),
+    }).to(DEV)
+
+
 def init_gaussians(xyz, rgb, max_scale):
     n = xyz.shape[0]
-    lin = srgb_to_linear(torch.tensor(rgb, dtype=torch.float32) / 255.0)
-    rho = (lin * 1.5).clamp(0.02, 0.98)
     dist = torch.tensor(knn_scale(xyz), dtype=torch.float32)
-    params = torch.nn.ParameterDict({
-        'means': torch.nn.Parameter(torch.tensor(xyz)),
-        # Isolated SfM outliers would start as huge half-opaque blankets (up to 10 units across
-        # on the full reference dive set, scene ~16): cap the starting size.
-        'scales': torch.nn.Parameter(torch.log(dist.clamp(max=max_scale))[:, None].repeat(1, 3)),
-        'quats': torch.nn.Parameter(torch.rand(n, 4)),
-        'opacities': torch.nn.Parameter(torch.logit(torch.full((n,), 0.5))),
-        'albedo': torch.nn.Parameter(torch.logit(rho)),
-        'amb': torch.nn.Parameter(torch.zeros(n, 1)),
-    }).to(DEV)
-    return params
+    # Isolated SfM outliers would start as huge half-opaque blankets (up to 10 units across
+    # on the full reference dive set, scene ~16): cap the starting size.
+    return make_params(torch.tensor(xyz), torch.log(dist.clamp(max=max_scale))[:, None].repeat(1, 3), torch.rand(n, 4),
+                       torch.logit(torch.full((n,), 0.5)), torch.tensor(rgb, dtype=torch.float32) / 255.0)
+
+
+def load_ply_params(path):
+    """Gaussians from a 3DGS PLY (e.g. a LichtFeld model): its geometry, and its base colour as the
+    starting albedo (view-dependent SH is dropped; the medium model explains the water)."""
+    from plyfile import PlyData
+    v = PlyData.read(path)['vertex'].data
+    col = lambda names: torch.tensor(np.stack([v[n] for n in names], 1), dtype=torch.float32)
+    srgb = (col(['f_dc_0', 'f_dc_1', 'f_dc_2']) * C0 + 0.5).clamp(0, 1)  # inverse of save_ply's f_dc
+    return make_params(col(['x', 'y', 'z']), col(['scale_0', 'scale_1', 'scale_2']), col(['rot_0', 'rot_1', 'rot_2', 'rot_3']),
+                       torch.tensor(v['opacity'], dtype=torch.float32), srgb)
+
+
+def load_surface_masks(scene, frames, cache, factor=8):
+    """Per frame, on the GPU at 1/factor of the training size: True where the mesh depth map
+    (<scene>/colmap/depths, mesh_depth.py) sees a surface (0 in a depth map = open water), or None
+    without a map. Cached in <cache>/surface/ as small PNGs: decoding the full-size 16-bit depth
+    maps takes far longer. Delete that folder after rewriting the depth maps."""
+    def one(fr):
+        stem = os.path.splitext(fr.name)[0] + '.png'
+        dst = os.path.join(cache, 'surface', stem)
+        if not os.path.exists(dst):
+            path = os.path.join(scene, 'colmap', 'depths', stem)
+            if not os.path.exists(path):
+                return None
+            hit = Image.fromarray((np.asarray(Image.open(path)) > 0).astype(np.uint8) * 255)
+            os.makedirs(os.path.dirname(dst), exist_ok=True)
+            hit.resize((max(1, fr.w // factor), max(1, fr.h // factor)), Image.BOX).save(dst)
+        return torch.from_numpy(np.asarray(Image.open(dst)) > 127)
+    with ThreadPoolExecutor(16) as pool:
+        return [m if m is None else m.to(DEV) for m in pool.map(one, frames)]
+
+
+def surface_keep(surf, A, h, w):
+    """[h, w, 1] loss weight: 0 where the mesh sees a surface but the splats cover under half the
+    pixel (a surface the crop removed), 1 elsewhere and for frames without a mask."""
+    if surf is None:
+        return 1.0
+    s = F.interpolate(surf.float()[None, None], size=(h, w), mode='nearest')[0, 0][..., None]
+    return 1 - s * (A.detach() < 0.5).float()
 
 
 def render(params, fr, rays, sh_free=False):
@@ -536,7 +585,14 @@ def main():
     ap.add_argument('--ckpt-every', type=int, default=5000, help='write ckpt_latest.pt every N steps (0 = off)')
     ap.add_argument('--render-from', default=None, help='checkpoint (ckpt_<iter>.pt): render strips instead of training')
     ap.add_argument('--render-frames', default='every100', help="with --render-from: 'eval', 'everyN', or a comma list of indices or image names")
+    ap.add_argument('--init-ply', default=None, help='start from this 3DGS PLY (e.g. a LichtFeld model) instead of the SfM points')
+    ap.add_argument('--freeze-geometry', action='store_true',
+                    help='with --init-ply: learn colour, ambient exposure and the medium only; positions, shapes and opacities stay fixed (no MCMC)')
+    ap.add_argument('--surface-mask', action='store_true',
+                    help='skip pixels where the mesh depth maps (<scene>/colmap/depths) see a surface the splats do not cover')
     args = ap.parse_args()
+    if args.freeze_geometry and not args.init_ply:
+        ap.error('--freeze-geometry needs --init-ply')
 
     torch.manual_seed(args.seed)
     np.random.seed(args.seed)
@@ -610,8 +666,17 @@ def main():
         print(f'rendered {len(picks)} strips to {rdir}')
         return
 
-    field = StructureField(xyz, 0.1 * d_med) if args.floater_penalty > 0 else None
-    params = init_gaussians(xyz, rgb, 0.25 * d_med)
+    frozen = args.freeze_geometry
+    field = StructureField(xyz, 0.1 * d_med) if args.floater_penalty > 0 and not frozen else None
+    params = load_ply_params(args.init_ply) if args.init_ply else init_gaussians(xyz, rgb, 0.25 * d_med)
+    print(f'{params["means"].shape[0]} Gaussians from {args.init_ply or "SfM points"}{", geometry frozen" if frozen else ""}', flush=True)
+    if frozen:
+        for k in ('means', 'scales', 'quats', 'opacities'):
+            params[k].requires_grad_(False)
+    surf = [None] * len(frames)
+    if args.surface_mask:
+        surf = load_surface_masks(scene, frames, os.path.join(out_dir, f'cache_{args.width}'))
+        print(f'surface masks for {sum(m is not None for m in surf)} of {len(frames)} frames', flush=True)
     max_log_scale = math.log(args.max_scale * d_med)
     # Position step size (and MCMC's noise, which is proportional to it) scales with a length. 3DGS
     # uses the camera spread, which suits a walk around one subject; a diver swimming a 15 m wreck
@@ -620,7 +685,8 @@ def main():
     spatial = min(scene_scale, args.spatial_scale * d_med) if args.spatial_scale > 0 else scene_scale
     print(f'position learning-rate scale {spatial:.3f} (scene {scene_scale:.2f}, d_med {d_med:.3f})', flush=True)
     lr = dict(means=1.6e-4 * spatial, scales=5e-3, quats=1e-3, opacities=5e-2, albedo=5e-3, amb=5e-3)
-    optimizers = {k: torch.optim.Adam([{'params': params[k], 'lr': lr[k], 'name': k}], eps=1e-15) for k in params}
+    optimizers = {k: torch.optim.Adam([{'params': params[k], 'lr': lr[k], 'name': k}], eps=1e-15)
+                  for k in params if params[k].requires_grad}
     med_groups = [
         {'params': [medium.beta_raw, medium.beta_b_raw, medium.tau_raw], 'lr': 2e-3},
         {'params': [medium.ambient_raw, medium.binf_sh], 'lr': 2e-3},
@@ -632,9 +698,10 @@ def main():
     # On the full reference dive set (2,285 photos), refinement running past ~2,500 steps turned every
     # run into thick water over big blurry splats, whatever the cap, floater penalty, position
     # step or snow trim; stopping at 2,490 trained cleanly (pipeline/docs/UNDERWATER.md).
-    strategy = MCMCStrategy(cap_max=args.cap, refine_every=args.refine_every, refine_stop_iter=args.refine_stop or int(args.iters * 0.83), verbose=False)
-    strategy.check_sanity(params, optimizers)
-    sstate = strategy.initialize_state()
+    if not frozen:
+        strategy = MCMCStrategy(cap_max=args.cap, refine_every=args.refine_every, refine_stop_iter=args.refine_stop or int(args.iters * 0.83), verbose=False)
+        strategy.check_sanity(params, optimizers)
+        sstate = strategy.initialize_state()
     # Positions (and MCMC's noise, proportional to their lr) settle over the first
     # --means-decay-steps, then hold at 1 %; the rest keeps training to --iters. Decaying over the
     # whole 30k left the step size large for thousands of steps on a scene whose camera spread is
@@ -669,7 +736,7 @@ def main():
         learn_medium = step >= args.medium_start
         lin, aux = medium(P, Q, A, Z, r, fr.R_c2w.to(DEV), fr.folder, idx, prior_amb[idx], prior_str[idx])
         pred = linear_to_srgb(lin).clamp(0, 1)
-        w = m
+        w = m * surface_keep(surf[idx], A, fr.h, fr.w)
         if step > 3000 and args.snow_trim > 0:
             # Marine snow is a few bright specks per photo: skip pixels brighter than predicted by
             # snow_trim, but never more than the brightest 2 % of residuals. Without the cap, a model
@@ -683,7 +750,8 @@ def main():
         ss = ssim_map(pred.permute(2, 0, 1)[None], gt.permute(2, 0, 1)[None])[0].permute(1, 2, 0)
         dssim = ((1 - ss) * w).sum() / (wsum * 3)
         loss = 0.8 * l1 + 0.2 * dssim
-        loss = loss + 0.01 * torch.sigmoid(params['opacities']).mean() + 0.01 * torch.exp(params['scales']).mean() / scene_scale
+        if not frozen:
+            loss = loss + 0.01 * torch.sigmoid(params['opacities']).mean() + 0.01 * torch.exp(params['scales']).mean() / scene_scale
         # Gauges: mean exposure residuals at zero; strobe backscatter small.
         loss = loss + 1e-2 * (medium.e_amb.mean() ** 2 + medium.e_str.mean() ** 2) + 1e-4 * (medium.e_amb ** 2 + medium.e_str ** 2).mean()
         loss = loss + 1e-3 * sum(F.softplus(b).mean() for b in medium.bs_raw.values())
@@ -702,17 +770,19 @@ def main():
             loss = loss + args.albedo_prior * ((torch.sigmoid(params['albedo'][vis]) - args.albedo_grey) ** 2).mean()
         loss.backward()
 
-        cur_means_lr = lr['means'] * means_decay ** min(step, decay_steps)
-        for g in optimizers['means'].param_groups:
-            g['lr'] = cur_means_lr
+        if not frozen:
+            cur_means_lr = lr['means'] * means_decay ** min(step, decay_steps)
+            for g in optimizers['means'].param_groups:
+                g['lr'] = cur_means_lr
         for o in optimizers.values():
             o.step(); o.zero_grad(set_to_none=True)
         if not learn_medium:
             medium.beta_raw.grad = None; medium.beta_b_raw.grad = None; medium.tau_raw.grad = None
         med_opt.step(); med_opt.zero_grad(set_to_none=True)
-        strategy.step_post_backward(params, optimizers, sstate, step, info, lr=cur_means_lr)
-        with torch.no_grad():  # no splat wider than max_scale x the median camera range
-            params['scales'].clamp_(max=max_log_scale)
+        if not frozen:  # MCMC relocation and the size cap only apply while the geometry trains
+            strategy.step_post_backward(params, optimizers, sstate, step, info, lr=cur_means_lr)
+            with torch.no_grad():  # no splat wider than max_scale x the median camera range
+                params['scales'].clamp_(max=max_log_scale)
         if args.ckpt_every and step % args.ckpt_every == 0 and step < args.iters:
             torch.save(dict(params={k: v.detach().cpu() for k, v in params.items()}, medium=medium.state_dict(),
                             prior_amb=prior_amb.cpu(), prior_str=prior_str.cpu(), frames=[fr.name for fr in frames],
@@ -760,7 +830,7 @@ def main():
                    splats=int(params['means'].shape[0]), wallTimeSeconds=round(time.time() - t_start, 1), peakVramGiB=round(peak, 2),
                    frames=len(frames), trainFrames=len(train_idx), evalFrames=len(eval_idx), dMed=d_med, ply=ply, log=log)
     if eval_idx:
-        metrics['eval'] = evaluate(params, medium, frames, rays, sorted(eval_idx), prior_amb, prior_str, out_dir)
+        metrics['eval'] = evaluate(params, medium, frames, rays, sorted(eval_idx), prior_amb, prior_str, out_dir, surf)
         print('eval', metrics['eval']['mean'], flush=True)
     json.dump(metrics, open(os.path.join(out_dir, 'training.metrics.json'), 'w'), indent=1)
     print(f'DONE {ply} ({params["means"].shape[0]} splats) in {(time.time() - t_start) / 60:.1f} min', flush=True)
@@ -801,7 +871,7 @@ def save_preview(out_dir, step, params, medium, fr, rays, idx, prior_amb, prior_
 
 
 @torch.no_grad()
-def evaluate(params, medium, frames, rays, idxs, prior_amb, prior_str, out_dir):
+def evaluate(params, medium, frames, rays, idxs, prior_amb, prior_str, out_dir, surf):
     # A held-out photo never trains its exposure residuals; give it the mean of its neighbours'
     # in capture order (LichtFeld's PPISP evaluates held-out photos the same way, "nearest").
     held = set(idxs)
@@ -813,13 +883,18 @@ def evaluate(params, medium, frames, rays, idxs, prior_amb, prior_str, out_dir):
     rows = []
     for i in idxs:
         fr = frames[i]
-        pred, _, _, _ = predict(params, medium, fr, rays, i, prior_amb, prior_str)
+        pred, _, A, _ = predict(params, medium, fr, rays, i, prior_amb, prior_str)
         gt = torch.from_numpy(np.asarray(Image.open(fr.image_path).convert('RGB'))).to(DEV).float() / 255
         m = torch.ones_like(gt[..., :1]) if not fr.mask_path else (torch.from_numpy(np.asarray(Image.open(fr.mask_path))).to(DEV).float()[..., None] > 127).float()
-        mse = (((pred - gt) ** 2) * m).sum() / (m.sum() * 3)
+        psnr = lambda mk: float(-10 * torch.log10((((pred - gt) ** 2) * mk).sum() / (mk.sum() * 3)))
         ss = ((ssim_map(pred.permute(2, 0, 1)[None], gt.permute(2, 0, 1)[None])[0].permute(1, 2, 0)) * m).sum() / (m.sum() * 3)
-        rows.append(dict(name=fr.name, psnr=float(-10 * torch.log10(mse)), ssim=float(ss)))
+        row = dict(name=fr.name, psnr=psnr(m), ssim=float(ss))
+        if surf[i] is not None:  # also scored without surfaces the splats do not cover
+            row['psnr_covered'] = psnr(m * surface_keep(surf[i], A, fr.h, fr.w))
+        rows.append(row)
     mean = dict(psnr=float(np.mean([r['psnr'] for r in rows])), ssim=float(np.mean([r['ssim'] for r in rows])), n=len(rows))
+    if all('psnr_covered' in r for r in rows):
+        mean['psnr_covered'] = float(np.mean([r['psnr_covered'] for r in rows]))
     return dict(mean=mean, images=rows)
 
 
