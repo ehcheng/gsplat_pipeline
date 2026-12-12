@@ -479,10 +479,16 @@ export function viewerPage({ baseHref, title, contentUrl = './scene.sog', camera
     ].join(''),
     inlineCss: true
   }).replace('<title>SuperSplat Viewer</title>', () => `<title>${title}</title>`);
-  if (!xr) return html;
   const rendererPick = "url.searchParams.has('webgl') ? 'webgl' : 'webgpu'";
   if (html.split(rendererPick).length !== 2) throw new Error('viewer-patch: the viewer HTML no longer picks its renderer with the expected expression; update scripts/viewer-patch.mjs.');
-  return html.replace(rendererPick, () => "'webgl' /* XR needs WebGL; see scripts/viewer-patch.mjs */");
+  if (xr) return html.replace(rendererPick, () => "'webgl' /* XR needs WebGL; see scripts/viewer-patch.mjs */");
+  // iPhone and iPad (iPadOS reports a Mac with touch points) start on WebGL: Safari's WebGPU on
+  // iOS 27.3 draws every scene crushed nearly to black, while ?webgl looks right (2026-12-11).
+  // ?webgpu forces WebGPU, to retest after iOS updates.
+  return html.replace(
+    rendererPick,
+    () => "url.searchParams.has('webgl') || (!url.searchParams.has('webgpu') && (/iPhone|iPad|iPod/.test(navigator.userAgent) || (/Macintosh/.test(navigator.userAgent) && navigator.maxTouchPoints > 1))) ? 'webgl' : 'webgpu' /* iOS: see scripts/viewer-patch.mjs */"
+  );
 }
 
 // Reads back what viewerPage was given from a built page (any template version since the
